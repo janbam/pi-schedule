@@ -41,6 +41,7 @@
     "@earendil-works/pi-ai": "link:../../src/pi-mono/packages/ai",
     "@earendil-works/pi-coding-agent": "link:../../src/pi-mono/packages/coding-agent",
     "@earendil-works/pi-tui": "link:../../src/pi-mono/packages/tui",
+    "@types/bun": "^1.5.0",
     "@types/node": "^24.0.0",
     "typebox": "link:../../src/pi-mono/node_modules/typebox",
     "typescript": "^5.9.0"

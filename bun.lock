@@ -8,6 +8,7 @@
         "@earendil-works/pi-ai": "link:../../src/pi-mono/packages/ai",
         "@earendil-works/pi-coding-agent": "link:../../src/pi-mono/packages/coding-agent",
         "@earendil-works/pi-tui": "link:../../src/pi-mono/packages/tui",
+        "@types/bun": "^1.5.0",
         "@types/node": "^24.0.0",
         "typebox": "link:../../src/pi-mono/node_modules/typebox",
         "typescript": "^5.9.0",
@@ -27,7 +28,11 @@
 
     "@earendil-works/pi-tui": ["@earendil-works/pi-tui@link:../../src/pi-mono/packages/tui", {}],
 
+    "@types/bun": ["@types/bun@1.5.0", "", { "dependencies": { "bun-types": "1.5.0" } }, "sha512-0M9ZFP/obsQnRCvch2JAtu4i4NOCs3Joij6C/vIeAnAql2Af90NZbgrFIOY/5KCZPQ0ModYyEfF6iCD95zsawQ=="],
+
     "@types/node": ["@types/node@24.19.5", "", { "dependencies": { "undici-types": ">=7.24.0 <7.24.7" } }, "sha512-ec/rFZqAUZi/EC7ULlCz+5PA1LhVyJRuKosNWxIwxqmTBl2s3HrNfHePxJboPKzzjPl4POoSp1b0bSyrjz2sRQ=="],
+
+    "bun-types": ["bun-types@1.5.0", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-HRxf3tNMrtEtkN0nxmBQYyMGxXufB67mFDxuDqxjvBsPsl7w1sdegPZbB7m8I57YhK+wMCNQt3yaKI4NFATr6w=="],
 
     "typebox": ["typebox@link:../../src/pi-mono/node_modules/typebox", {}],
 
