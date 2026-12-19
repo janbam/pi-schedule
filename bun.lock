@@ -1,0 +1,38 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "pi-schedule",
+      "devDependencies": {
+        "@earendil-works/pi-ai": "link:../../src/pi-mono/packages/ai",
+        "@earendil-works/pi-coding-agent": "link:../../src/pi-mono/packages/coding-agent",
+        "@earendil-works/pi-tui": "link:../../src/pi-mono/packages/tui",
+        "@types/node": "^24.0.0",
+        "typebox": "link:../../src/pi-mono/node_modules/typebox",
+        "typescript": "^5.9.0",
+      },
+      "peerDependencies": {
+        "@earendil-works/pi-ai": "*",
+        "@earendil-works/pi-coding-agent": "*",
+        "@earendil-works/pi-tui": "*",
+        "typebox": "*",
+      },
+    },
+  },
+  "packages": {
+    "@earendil-works/pi-ai": ["@earendil-works/pi-ai@link:../../src/pi-mono/packages/ai", { "bin": { "pi-ai": "dist/cli.js" } }],
+
+    "@earendil-works/pi-coding-agent": ["@earendil-works/pi-coding-agent@link:../../src/pi-mono/packages/coding-agent", { "bin": { "pi": "dist/bundle/cli.js" } }],
+
+    "@earendil-works/pi-tui": ["@earendil-works/pi-tui@link:../../src/pi-mono/packages/tui", {}],
+
+    "@types/node": ["@types/node@24.19.5", "", { "dependencies": { "undici-types": ">=7.24.0 <7.24.7" } }, "sha512-ec/rFZqAUZi/EC7ULlCz+5PA1LhVyJRuKosNWxIwxqmTBl2s3HrNfHePxJboPKzzjPl4POoSp1b0bSyrjz2sRQ=="],
+
+    "typebox": ["typebox@link:../../src/pi-mono/node_modules/typebox", {}],
+
+    "typescript": ["typescript@5.9.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="],
+
+    "undici-types": ["undici-types@7.24.6", "", {}, "sha512-WRNW+sJgj5OBN4/0JpHFqtqzhpbnV0GuB+OozA9gCL7a993SmU+1JBZCzLNxYsbMfIeDL+lTsphD5jN5N+n0zg=="],
+  }
+}

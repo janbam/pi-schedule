@@ -1,0 +1,51 @@
+{
+  "name": "pi-schedule",
+  "version": "0.1.0",
+  "description": "Pi extension that lets the AI schedule one-shot and recurring self-wakeups with relative durations, absolute times, intervals, and cron expressions.",
+  "type": "module",
+  "license": "MIT",
+  "main": "src/index.ts",
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "schedule",
+    "timer",
+    "cron"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/janbam/pi-schedule.git"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "verify": "bun run typecheck && bun test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "link:../../src/pi-mono/packages/ai",
+    "@earendil-works/pi-coding-agent": "link:../../src/pi-mono/packages/coding-agent",
+    "@earendil-works/pi-tui": "link:../../src/pi-mono/packages/tui",
+    "@types/node": "^24.0.0",
+    "typebox": "link:../../src/pi-mono/node_modules/typebox",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
