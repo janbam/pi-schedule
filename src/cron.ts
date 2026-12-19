@@ -10,7 +10,13 @@
  * - Accurate IANA timezone evaluation and DST transition handling via `Intl.DateTimeFormat`
  */
 
-import { daysInMonth, getZonedParts, zonedPartsToEpochMs } from "./time.ts";
+import {
+	daysInMonth,
+	findRepeatedZonedEpochMs,
+	getTimezoneOffsetMs,
+	getZonedParts,
+	zonedPartsToEpochMs,
+} from "./time.ts";
 
 /** Parsed representation of a validated 5-field cron expression. */
 export interface ParsedCron {
@@ -106,9 +112,16 @@ function parseCronField(
 	min: number,
 	max: number,
 	fieldName: string,
-	names?: Readonly<Record<string, number>>,
-	normalizeValue?: (v: number) => number,
+	options?: {
+		/** Upper bound for wildcard (`*`) and open-ended step (`start/step`) iteration (e.g. 6 for DOW). */
+		stepMax?: number;
+		names?: Readonly<Record<string, number>>;
+		normalizeValue?: (v: number) => number;
+	},
 ): { values: Set<number>; isWildcard: boolean } {
+	const stepMax = options?.stepMax ?? max;
+	const names = options?.names;
+	const normalizeValue = options?.normalizeValue;
 	const values = new Set<number>();
 	const isWildcard = field === "*";
 
@@ -140,7 +153,7 @@ function parseCronField(
 
 		if (rangeExpr === "*") {
 			start = min;
-			end = max;
+			end = stepMax;
 		} else if (rangeExpr.includes("-")) {
 			const bounds = rangeExpr.split("-");
 			if (bounds.length !== 2 || !bounds[0] || !bounds[1]) {
@@ -154,8 +167,8 @@ function parseCronField(
 			}
 		} else {
 			start = parseCronAtom(rangeExpr, min, max, fieldName, names);
-			// Standard cron semantics: `5/15` means starting at 5 every 15 up to field max; plain `5` means just 5.
-			end = stepStr !== undefined ? max : start;
+			// Standard cron semantics: `start/step` iterates up to `stepMax` (avoiding spurious 7 -> 0 Sunday on DOW).
+			end = stepStr !== undefined ? Math.max(start, stepMax) : start;
 		}
 
 		for (let v = start; v <= end; v += step) {
@@ -187,16 +200,22 @@ export function parseCron(expression: string): ParsedCron {
 	const fields = expanded.split(/\s+/);
 
 	if (fields.length !== 5) {
+		const extraHint =
+			fields.length === 6 ? ' For sub-minute intervals, use `every` (e.g. every: "30s") instead of 6-field cron.' : "";
 		throw new Error(
-			`Cron expression "${trimmed}" must have 5 fields (minute hour day-of-month month day-of-week) or be a macro (@hourly, @daily, @weekly, @monthly, @yearly). Got ${fields.length} field(s).`,
+			`Cron expression "${trimmed}" must have 5 fields (minute hour day-of-month month day-of-week) or be a macro (@hourly, @daily, @weekly, @monthly, @yearly). Got ${fields.length} field(s).${extraHint}`,
 		);
 	}
 
 	const minutes = parseCronField(fields[0]!, 0, 59, "minute");
 	const hours = parseCronField(fields[1]!, 0, 23, "hour");
 	const daysOfMonth = parseCronField(fields[2]!, 1, 31, "day-of-month");
-	const months = parseCronField(fields[3]!, 1, 12, "month", MONTH_NAMES);
-	const daysOfWeek = parseCronField(fields[4]!, 0, 7, "day-of-week", DOW_NAMES, (v) => (v === 7 ? 0 : v));
+	const months = parseCronField(fields[3]!, 1, 12, "month", { names: MONTH_NAMES });
+	const daysOfWeek = parseCronField(fields[4]!, 0, 7, "day-of-week", {
+		stepMax: 6,
+		names: DOW_NAMES,
+		normalizeValue: (v) => (v === 7 ? 0 : v),
+	});
 
 	// Verify at least one allowed (month, day-of-month) pair can exist on a real calendar
 	// when day-of-week is wildcard (prevents impossible expressions like `0 0 31 2 *`).
@@ -259,7 +278,17 @@ function nextInSet(set: ReadonlySet<number>, target: number, max: number): numbe
  */
 export function nextCronTimestamp(parsed: ParsedCron, afterMs: number, timeZone: string): number {
 	// Cron granularity is 1 minute; start searching at the next whole minute strictly after `afterMs`.
-	const firstCandidateUtc = Math.floor(afterMs / 60_000) * 60_000 + 60_000;
+	let firstCandidateUtc = Math.floor(afterMs / 60_000) * 60_000 + 60_000;
+
+	// If stepping from `afterMs` to `firstCandidateUtc` crosses a DST fall-back transition
+	// (e.g. `02:59 CEST` -> `02:00 CET`), advance past the repeated wall-clock span so wall-clock
+	// jobs like `59 2 * * *` fire once on fall-back day instead of repeating.
+	const offsetBefore = getTimezoneOffsetMs(afterMs, timeZone);
+	const offsetAtCandidate = getTimezoneOffsetMs(firstCandidateUtc, timeZone);
+	if (offsetAtCandidate < offsetBefore) {
+		firstCandidateUtc += offsetBefore - offsetAtCandidate;
+	}
+
 	const startParts = getZonedParts(firstCandidateUtc, timeZone);
 
 	let year = startParts.year;
@@ -343,21 +372,16 @@ export function nextCronTimestamp(parsed: ParsedCron, afterMs: number, timeZone:
 			return epochMs;
 		}
 
-		// Handle DST fall-back repeated hour: if the first occurrence was `<= afterMs`,
-		// check whether +1 hour maps to the exact same wall-clock minute (second occurrence).
+		// Handle DST fall-back repeated hour: if the first occurrence was `<= afterMs` (e.g. a schedule
+		// newly created mid-second repeated hour), target its second occurrence if still ahead.
 		if (epochMs !== null && epochMs <= afterMs) {
-			const secondOccurrence = epochMs + 3_600_000;
-			if (secondOccurrence > afterMs) {
-				const check = getZonedParts(secondOccurrence, timeZone);
-				if (
-					check.year === year &&
-					check.month === month &&
-					check.day === day &&
-					check.hour === hour &&
-					check.minute === minute
-				) {
-					return secondOccurrence;
-				}
+			const secondOccurrence = findRepeatedZonedEpochMs(
+				{ year, month, day, hour, minute, second: 0 },
+				epochMs,
+				timeZone,
+			);
+			if (secondOccurrence !== null && secondOccurrence > afterMs) {
+				return secondOccurrence;
 			}
 		}
 

@@ -41,6 +41,9 @@ export const MAX_TIMER_STEP_MS = 60_000;
 /** Reload grace window: a recurring tick missed during a brief `/reload` still fires once. */
 const RELOAD_GRACE_MS = 5_000;
 
+/** Maximum number of terminal (completed/cancelled/expired) schedules retained in persisted snapshots. */
+export const MAX_HISTORY_RECORDS = 50;
+
 /** Opaque timer handle returned by `setTimer` and accepted by `clearTimer`. */
 export type TimerHandle = ReturnType<typeof setTimeout>;
 
@@ -174,6 +177,7 @@ export class ScheduleManager {
 	private readonly onStateChange: () => void;
 
 	private nextId = 1;
+	private sessionId: string | undefined;
 	private schedules = new Map<string, ScheduleRecord>();
 	private timers = new Map<string, TimerHandle>();
 	/** Recurring schedule IDs that already queued a wakeup during the current busy run. */
@@ -191,10 +195,11 @@ export class ScheduleManager {
 		this.onStateChange = options.onStateChange ?? (() => {});
 	}
 
-	/** Return a serializable branch snapshot of all schedules. */
+	/** Return a serializable branch snapshot (history pruning runs before persistence in `persistAndNotify`). */
 	getSnapshot(): ScheduleSnapshot {
 		return {
 			version: 1,
+			sessionId: this.sessionId,
 			nextId: this.nextId,
 			schedules: Array.from(this.schedules.values(), cloneRecord),
 		};
@@ -251,12 +256,17 @@ export class ScheduleManager {
 	}
 
 	/**
-	 * Resolve a schedule by exact ID (case-insensitive) or unique label.
+	 * Resolve a schedule by exact ID (case-insensitive) or unique label, returning a safe clone.
 	 *
 	 * Prefers active/paused schedules when matching by label so reused labels target
 	 * the live schedule rather than an old completed one.
 	 */
 	resolve(idOrLabel: string): ScheduleRecord {
+		return cloneRecord(this.resolveRecord(idOrLabel));
+	}
+
+	/** Internal lookup returning the live mutable `ScheduleRecord` reference. */
+	private resolveRecord(idOrLabel: string): ScheduleRecord {
 		const query = idOrLabel.trim();
 		if (!query) {
 			throw new Error("Schedule ID or label cannot be empty.");
@@ -352,7 +362,7 @@ export class ScheduleManager {
 	/** Update or reschedule an existing active or paused schedule in place. */
 	update(input: UpdateScheduleInput): { schedule: ScheduleRecord; rolledToTomorrow: boolean } {
 		const nowMs = this.now();
-		const existing = this.resolve(input.id);
+		const existing = this.resolveRecord(input.id);
 
 		if (existing.status !== "active" && existing.status !== "paused") {
 			throw new Error(
@@ -396,6 +406,9 @@ export class ScheduleManager {
 		const jitterMs = input.jitter !== undefined ? parseDuration(input.jitter) : existing.jitterMs;
 		const untilAt = input.until !== undefined ? parseUntilTime(input.until, nowMs, timezone) : existing.untilAt;
 
+		// Transition `maxRuns` cleanly across one-shot <-> recurring conversions:
+		// converting a one-shot (`maxRuns = 1`) into a recurring schedule clears the inherited `1`
+		// unless the caller explicitly sets `maxRuns`.
 		let maxRuns = existing.maxRuns;
 		if (input.maxRuns !== undefined) {
 			if (!isRecurringKind(kind) && input.maxRuns !== 1) {
@@ -404,7 +417,7 @@ export class ScheduleManager {
 			if (!Number.isInteger(input.maxRuns) || input.maxRuns < 1) {
 				throw new Error("`max_runs` must be a positive integer.");
 			}
-			if (input.maxRuns <= existing.runCount) {
+			if (isRecurringKind(kind) && input.maxRuns <= existing.runCount) {
 				throw new Error(
 					`\`max_runs\` (${input.maxRuns}) must be greater than runs already completed (${existing.runCount}).`,
 				);
@@ -412,6 +425,8 @@ export class ScheduleManager {
 			maxRuns = input.maxRuns;
 		} else if (!isRecurringKind(kind)) {
 			maxRuns = 1;
+		} else if (!isRecurringKind(existing.kind)) {
+			maxRuns = undefined;
 		}
 
 		if (untilAt !== undefined && nextRunAt !== null && untilAt < nextRunAt) {
@@ -500,11 +515,12 @@ export class ScheduleManager {
 				}
 				s.effectiveNextRunAt = this.applyJitter(s.nextRunAt, s.jitterMs);
 			} else {
-				// One-shot schedule: preserve nominal target time; if past due, fire immediately.
+				// One-shot schedule: preserve nominal target time; past-due timers fire immediately because
+				// `armSchedule()` clamps step delay to >= 0 while preserving honest `delayMs`.
 				if (s.nextRunAt === null) {
 					s.nextRunAt = nowMs;
 				}
-				s.effectiveNextRunAt = s.nextRunAt <= nowMs ? nowMs : this.applyJitter(s.nextRunAt, s.jitterMs);
+				s.effectiveNextRunAt = this.applyJitter(s.nextRunAt, s.jitterMs);
 			}
 
 			s.status = "active";
@@ -544,7 +560,7 @@ export class ScheduleManager {
 
 	/** Immediately fire an active or paused schedule (used by human `/schedules trigger`). */
 	triggerNow(idOrLabel: string): ScheduleRecord {
-		const schedule = this.resolve(idOrLabel);
+		const schedule = this.resolveRecord(idOrLabel);
 		if (schedule.status !== "active" && schedule.status !== "paused") {
 			throw new Error(`Cannot trigger schedule ${schedule.id} because its status is "${schedule.status}".`);
 		}
@@ -597,11 +613,14 @@ export class ScheduleManager {
 	restoreFromSnapshot(
 		snapshot: ScheduleSnapshot | null,
 		reason: RestoreReason,
+		currentSessionId?: string,
+		options?: { readOnly?: boolean },
 	): { pausedOnFork: number; missedOneShots: number; skippedRecurring: number } {
 		this.disarmAll();
 		this.queuedDuringBusyRun.clear();
 		this.schedules.clear();
 		this.nextId = 1;
+		this.sessionId = currentSessionId;
 		this.disposed = false;
 
 		if (!snapshot || reason === "new") {
@@ -614,7 +633,22 @@ export class ScheduleManager {
 			this.schedules.set(raw.id, cloneRecord(raw));
 		}
 
+		// In single-shot (`print`/`json`) modes, load state for inspection without arming timers
+		// or firing missed wakeups that could hijack stdout mid-run.
+		if (options?.readOnly) {
+			this.onStateChange();
+			return { pausedOnFork: 0, missedOneShots: 0, skippedRecurring: 0 };
+		}
+
 		const nowMs = this.now();
+		// Detect forked/cloned sessions both from explicit runtime `fork` reason and from CLI `--fork`
+		// where a new session ID inherits an older session's persisted snapshot.
+		const isDerivedSession =
+			reason === "fork" ||
+			(snapshot.sessionId !== undefined &&
+				currentSessionId !== undefined &&
+				snapshot.sessionId !== currentSessionId);
+
 		let mutated = false;
 		let pausedOnFork = 0;
 		let missedOneShots = 0;
@@ -624,7 +658,7 @@ export class ScheduleManager {
 			if (s.status !== "active") continue;
 
 			// Forks pause inherited active schedules so an experimental branch doesn't silently run parent timers.
-			if (reason === "fork") {
+			if (isDerivedSession) {
 				s.status = "paused";
 				s.statusReason = "Paused automatically on session fork.";
 				s.updatedAt = nowMs;
@@ -765,7 +799,7 @@ export class ScheduleManager {
 		if (!target.id) {
 			throw new Error(`Specify \`id\` (or \`all: true\`) to target ${stateLabel} schedule(s).`);
 		}
-		const resolved = this.resolve(target.id);
+		const resolved = this.resolveRecord(target.id);
 		if (!predicate(resolved)) {
 			throw new Error(`Schedule ${resolved.id} is "${resolved.status}", not ${stateLabel}.`);
 		}
@@ -911,8 +945,10 @@ export class ScheduleManager {
 			}
 		}
 
+		// Measure delay against `effectiveNextRunAt` so intentional jitter is not reported as late delivery.
 		const scheduledFor = schedule.nextRunAt ?? nowMs;
-		const delayMs = options.manual ? 0 : Math.max(0, nowMs - scheduledFor);
+		const expectedAt = schedule.effectiveNextRunAt ?? scheduledFor;
+		const delayMs = options.manual ? 0 : Math.max(0, nowMs - expectedAt);
 
 		schedule.runCount++;
 		schedule.lastRunAt = nowMs;
@@ -954,7 +990,7 @@ export class ScheduleManager {
 			scheduledFor,
 			firedAt: nowMs,
 			delayMs,
-			nextRunAt: schedule.nextRunAt,
+			nextRunAt: schedule.status === "active" ? schedule.nextRunAt : null,
 			completedAfterRun,
 			manualTrigger: options.manual || undefined,
 		};
@@ -992,8 +1028,26 @@ export class ScheduleManager {
 		return false;
 	}
 
-	/** Persist the current snapshot and trigger UI refresh hooks. */
+	/** Prune oldest terminal records beyond `MAX_HISTORY_RECORDS` so snapshots stay O(1) bounded. */
+	private pruneHistory(): void {
+		const terminal: ScheduleRecord[] = [];
+		for (const s of this.schedules.values()) {
+			if (s.status !== "active" && s.status !== "paused") {
+				terminal.push(s);
+			}
+		}
+		if (terminal.length <= MAX_HISTORY_RECORDS) return;
+
+		terminal.sort((a, b) => a.updatedAt - b.updatedAt);
+		const excess = terminal.length - MAX_HISTORY_RECORDS;
+		for (let i = 0; i < excess; i++) {
+			this.schedules.delete(terminal[i]!.id);
+		}
+	}
+
+	/** Prune bounded history, persist the current snapshot, and trigger UI refresh hooks. */
 	private persistAndNotify(): void {
+		this.pruneHistory();
 		this.onPersist(this.getSnapshot());
 		this.onStateChange();
 	}

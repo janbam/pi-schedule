@@ -26,6 +26,7 @@ import {
 } from "./types.ts";
 import {
 	formatFooterStatus,
+	formatScheduleWhen,
 	formatTimingBadge,
 	renderScheduleCall,
 	renderScheduleResult,
@@ -245,7 +246,10 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", async (event, ctx) => {
 		activeCtx = ctx;
 		const snapshot = readLatestSnapshot(ctx);
-		const summary = manager.restoreFromSnapshot(snapshot, event.reason);
+		const readOnly = ctx.mode === "print" || ctx.mode === "json";
+		const summary = manager.restoreFromSnapshot(snapshot, event.reason, ctx.sessionManager.getSessionId(), {
+			readOnly,
+		});
 		refreshStatusUI();
 
 		if (ctx.hasUI && summary.pausedOnFork > 0) {
@@ -260,7 +264,8 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 	pi.on("session_tree", async (_event, ctx) => {
 		activeCtx = ctx;
 		const snapshot = readLatestSnapshot(ctx);
-		manager.restoreFromSnapshot(snapshot, "tree");
+		const readOnly = ctx.mode === "print" || ctx.mode === "json";
+		manager.restoreFromSnapshot(snapshot, "tree", ctx.sessionManager.getSessionId(), { readOnly });
 		refreshStatusUI();
 	});
 
@@ -334,10 +339,11 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 						skipIfBusy: params.skip_if_busy,
 					});
 
+					const createdNow = schedule.updatedAt;
 					const lines: string[] = [
 						`Scheduled ${schedule.id}${schedule.label ? ` "${schedule.label}"` : ""} (${formatTimingBadge(schedule)}).`,
-						`Current time: ${formatTimestamp(nowMs, schedule.timezone)}`,
-						`Next wakeup: ${formatTimestamp(schedule.effectiveNextRunAt!, schedule.timezone)} (${formatCountdown(schedule.effectiveNextRunAt!, nowMs)})`,
+						`Current time: ${formatTimestamp(createdNow, schedule.timezone)}`,
+						`Next wakeup: ${formatTimestamp(schedule.effectiveNextRunAt!, schedule.timezone)} (${formatCountdown(schedule.effectiveNextRunAt!, createdNow)})`,
 					];
 					if (rolledToTomorrow) {
 						lines.push("Note: that clock time already passed today, so it was scheduled for tomorrow.");
@@ -368,7 +374,7 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 
 					const details: ScheduleToolDetails = {
 						action: "create",
-						now: nowMs,
+						now: createdNow,
 						timezone: schedule.timezone,
 						schedule,
 						rolledToTomorrow: rolledToTomorrow || undefined,
@@ -378,7 +384,9 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 				}
 
 				case "list": {
-					const items = manager.list({ includeHistory: params.include_history });
+					const items = params.id
+						? [manager.resolve(params.id)]
+						: manager.list({ includeHistory: params.include_history });
 					const lines: string[] = [`Current time: ${formatTimestamp(nowMs, localTz)}`];
 					if (items.length === 0) {
 						lines.push(
@@ -387,7 +395,7 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 								: "No active or paused schedules.",
 						);
 					} else {
-						lines.push(`Schedules (${items.length}):`);
+						lines.push(params.id ? "Schedule:" : `Schedules (${items.length}):`);
 						for (const s of items) {
 							lines.push(formatScheduleSummaryLine(s, nowMs));
 						}
@@ -423,14 +431,17 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 						skipIfBusy: params.skip_if_busy,
 					});
 
+					const updatedNow = schedule.updatedAt;
 					const lines: string[] = [
 						`Updated ${schedule.id}${schedule.label ? ` "${schedule.label}"` : ""} [${schedule.status}] (${formatTimingBadge(schedule)}).`,
-						`Current time: ${formatTimestamp(nowMs, schedule.timezone)}`,
+						`Current time: ${formatTimestamp(updatedNow, schedule.timezone)}`,
 					];
-					if (schedule.effectiveNextRunAt !== null) {
+					if (schedule.status === "active" && schedule.effectiveNextRunAt !== null) {
 						lines.push(
-							`Next wakeup: ${formatTimestamp(schedule.effectiveNextRunAt, schedule.timezone)} (${formatCountdown(schedule.effectiveNextRunAt, nowMs)})`,
+							`Next wakeup: ${formatTimestamp(schedule.effectiveNextRunAt, schedule.timezone)} (${formatCountdown(schedule.effectiveNextRunAt, updatedNow)})`,
 						);
+					} else if (schedule.status === "paused") {
+						lines.push("Status: paused (call resume to arm).");
 					}
 					if (rolledToTomorrow) {
 						lines.push("Note: that clock time already passed today, so it was scheduled for tomorrow.");
@@ -438,7 +449,7 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 
 					const details: ScheduleToolDetails = {
 						action: "update",
-						now: nowMs,
+						now: updatedNow,
 						timezone: schedule.timezone,
 						schedule,
 						rolledToTomorrow: rolledToTomorrow || undefined,
@@ -462,13 +473,18 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 				case "resume": {
 					const affected = manager.resume({ id: params.id, all: params.all });
 					const ids = affected.map((s) => s.id);
+					const resumedCount = affected.filter((s) => s.status === "active").length;
+					const expiredCount = affected.filter((s) => s.status === "expired").length;
+					const header =
+						expiredCount > 0 && resumedCount === 0
+							? `Expired ${expiredCount} schedule(s) while paused:`
+							: expiredCount > 0
+								? `Resumed ${resumedCount} schedule(s), expired ${expiredCount}:`
+								: `Resumed ${resumedCount} schedule(s):`;
 					const lines =
 						ids.length === 0
 							? ["No paused schedules to resume."]
-							: [
-									`Resumed ${ids.length} schedule(s):`,
-									...affected.map((s) => formatScheduleSummaryLine(s, nowMs)),
-								];
+							: [header, ...affected.map((s) => formatScheduleSummaryLine(s, nowMs))];
 					return {
 						content: [{ type: "text", text: lines.join("\n") }],
 						details: { action: "resume", now: nowMs, timezone: localTz, affectedIds: ids, schedules: affected },
@@ -513,14 +529,18 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 			}
 
 			const sub = parts[0]!;
-			const argPrefix = parts[1] ?? "";
+			const argPrefix = parts.slice(1).join(" ");
 			const candidates: AutocompleteItem[] = [];
-			if (sub === "cancel" || sub === "pause" || sub === "resume") {
-				candidates.push({ value: `${sub} all`, label: "all", description: `Apply ${sub} to all schedules` });
-			}
-			for (const s of manager.list()) {
-				const desc = s.label ? `${s.label} · ${formatTimingBadge(s)}` : formatTimingBadge(s);
-				candidates.push({ value: `${sub} ${s.id}`, label: s.id, description: desc });
+			if (sub === "list" || sub === "ls") {
+				candidates.push({ value: `${sub} all`, label: "all", description: "Include completed/cancelled history" });
+			} else {
+				if (sub === "cancel" || sub === "pause" || sub === "resume") {
+					candidates.push({ value: `${sub} all`, label: "all", description: `Apply ${sub} to all schedules` });
+				}
+				for (const s of manager.list()) {
+					const desc = s.label ? `${s.label} · ${formatTimingBadge(s)}` : formatTimingBadge(s);
+					candidates.push({ value: `${sub} ${s.id}`, label: s.id, description: desc });
+				}
 			}
 
 			const filtered = candidates.filter((c) => c.label.startsWith(argPrefix));
@@ -531,7 +551,7 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 			activeCtx = ctx;
 			const tokens = args.trim().split(/\s+/).filter(Boolean);
 			const sub = tokens[0]?.toLowerCase();
-			const targetArg = tokens[1];
+			const targetArg = tokens.slice(1).join(" ") || undefined;
 
 			try {
 				if (!sub) {
@@ -542,6 +562,7 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 									const item = manager.resolve(id);
 									if (item.status === "active") manager.pause({ id });
 									else if (item.status === "paused") manager.resume({ id });
+									else throw new Error(`Cannot pause/resume ${item.id} (status: ${item.status}).`);
 								},
 								onCancel: (id) => {
 									manager.cancel({ id }, "Cancelled by user via /schedules.");
@@ -562,13 +583,7 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 						items.length === 0
 							? "No active or paused schedules."
 							: items
-									.map((s) => {
-										const when =
-											s.effectiveNextRunAt !== null
-												? formatCountdown(s.effectiveNextRunAt, nowMs)
-												: s.status;
-										return `${s.id}${s.label ? ` (${s.label})` : ""}: ${formatTimingBadge(s)} · ${when}`;
-									})
+									.map((s) => `${s.id}${s.label ? ` (${s.label})` : ""}: ${formatTimingBadge(s)} · ${formatScheduleWhen(s, nowMs)}`)
 									.join("\n");
 					ctx.ui.notify(msg, "info");
 					return;
@@ -627,12 +642,12 @@ export default function piScheduleExtension(pi: ExtensionAPI): void {
 						return;
 					}
 					const affected = manager.resume(targetArg === "all" ? { all: true } : { id: targetArg });
-					ctx.ui.notify(
-						affected.length === 0
-							? "No paused schedules to resume."
-							: `Resumed: ${affected.map((s) => s.id).join(", ")}`,
-						"info",
-					);
+					const resumed = affected.filter((s) => s.status === "active").map((s) => s.id);
+					const expired = affected.filter((s) => s.status === "expired").map((s) => s.id);
+					const parts: string[] = [];
+					if (resumed.length > 0) parts.push(`Resumed: ${resumed.join(", ")}`);
+					if (expired.length > 0) parts.push(`Expired: ${expired.join(", ")}`);
+					ctx.ui.notify(parts.length === 0 ? "No paused schedules to resume." : parts.join(" · "), "info");
 					return;
 				}
 

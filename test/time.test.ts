@@ -55,6 +55,14 @@ describe("parseAbsoluteTime", () => {
 
 		const compactOffset = parseAbsoluteTime("2026-12-19 14:30+0100", nowMs, tz);
 		expect(compactOffset.epochMs).toBe(Date.parse("2026-12-19T13:30:00Z"));
+
+		const spaceBeforeOffset = parseAbsoluteTime("2026-12-19T14:30 +01:00", nowMs, tz);
+		expect(spaceBeforeOffset.epochMs).toBe(Date.parse("2026-12-19T13:30:00Z"));
+
+		const lowercaseT = parseAbsoluteTime("2026-12-19t13:30:00 Z", nowMs, tz);
+		expect(lowercaseT.epochMs).toBe(Date.parse("2026-12-19T13:30:00Z"));
+
+		expect(() => parseAbsoluteTime("2026-12-19T14:30+25:00", nowMs, tz)).toThrow(/Invalid timezone offset/i);
 	});
 
 	test("parses local date + time in the target timezone", () => {
@@ -119,6 +127,21 @@ describe("parseAbsoluteTime", () => {
 		// Europe/Berlin springs forward 2026-03-29 at 02:00 -> 03:00 (02:30 does not exist)
 		const beforeSpring = Date.parse("2026-03-28T12:00:00Z");
 		expect(() => parseAbsoluteTime("2026-03-29 02:30", beforeSpring, "Europe/Berlin")).toThrow(/daylight saving/i);
+
+		// Bare "02:30" at 01:00 on spring-forward day should also reject the nonexistent wall-clock gap
+		const springMorning = Date.parse("2026-03-29T00:00:00Z"); // 01:00 CET
+		expect(() => parseAbsoluteTime("02:30", springMorning, "Europe/Berlin")).toThrow(/daylight saving/i);
+	});
+
+	test("targets the second fall-back occurrence during the repeated hour for bare and `today` times", () => {
+		// Europe/Berlin falls back 2026-10-25: 02:15 CET is 01:15Z; 02:30 CET is 01:30Z (15m ahead)
+		const duringSecondHour = Date.parse("2026-10-25T01:15:00Z");
+		const bare = parseAbsoluteTime("02:30", duringSecondHour, "Europe/Berlin");
+		expect(bare.epochMs).toBe(Date.parse("2026-10-25T01:30:00Z"));
+		expect(bare.rolledToTomorrow).toBe(false);
+
+		const today = parseAbsoluteTime("today 02:30", duringSecondHour, "Europe/Berlin");
+		expect(today.epochMs).toBe(Date.parse("2026-10-25T01:30:00Z"));
 	});
 
 	test("canonically picks the earliest instant during DST fall-back ambiguous hours", () => {
@@ -154,7 +177,7 @@ describe("parseUntilTime, resolveTimezone, and formatting", () => {
 		expect(formatDuration(90_000_000)).toBe("1d 1h");
 		expect(formatCountdown(nowMs + 90_000, nowMs)).toBe("in 1m 30s");
 		expect(formatCountdown(nowMs - 15_000, nowMs)).toBe("overdue by 15s");
-		expect(formatTimestamp(nowMs, "Europe/Berlin")).toContain("2026-12-19 10:00:00");
-		expect(formatTimestamp(nowMs, "Europe/Berlin")).toContain("Europe/Berlin, +01:00");
+		expect(formatTimestamp(nowMs, "Europe/Berlin")).toBe("2026-12-19 10:00:00 +01:00 (Europe/Berlin)");
+		expect(formatTimestamp(nowMs, "Europe/Berlin", { compact: true })).toBe("2026-12-19 10:00:00 +01:00");
 	});
 });

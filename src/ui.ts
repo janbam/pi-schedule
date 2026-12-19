@@ -30,6 +30,25 @@ export function formatTimingBadge(schedule: Pick<ScheduleRecord, "kind" | "spec"
 	return `${schedule.kind} ${schedule.spec}`;
 }
 
+/**
+ * Format when a schedule will next fire (only when `status === "active"`),
+ * otherwise returning its lifecycle status (`paused`, `completed`, `cancelled`, `expired`).
+ */
+export function formatScheduleWhen(
+	schedule: Pick<ScheduleRecord, "status" | "effectiveNextRunAt" | "timezone">,
+	nowMs: number,
+	options?: { withTimestamp?: boolean },
+): string {
+	if (schedule.status !== "active" || schedule.effectiveNextRunAt === null) {
+		return schedule.status;
+	}
+	const countdown = formatCountdown(schedule.effectiveNextRunAt, nowMs);
+	if (options?.withTimestamp) {
+		return `${formatTimestamp(schedule.effectiveNextRunAt, schedule.timezone, { compact: true })} (${countdown})`;
+	}
+	return countdown;
+}
+
 /** Format a concise footer status string, or `undefined` when no active/paused schedules exist. */
 export function formatFooterStatus(manager: ScheduleManager, nowMs: number, theme?: Theme): string | undefined {
 	const counts = manager.getCounts();
@@ -109,11 +128,11 @@ export function renderScheduleResult(
 	const details = result.details;
 	const fallbackText = result.content[0]?.type === "text" ? result.content[0].text : "";
 
+	if (context.isError || details?.error) {
+		return new Text(theme.fg("error", details?.error ?? fallbackText), 0, 0);
+	}
 	if (!details) {
 		return new Text(fallbackText, 0, 0);
-	}
-	if (details.error || context.isError) {
-		return new Text(theme.fg("error", details.error ?? fallbackText), 0, 0);
 	}
 
 	const nowMs = details.now;
@@ -125,10 +144,7 @@ export function renderScheduleResult(
 			if (!s) return new Text(fallbackText, 0, 0);
 			const verb = details.action === "create" ? "Scheduled" : "Updated";
 			const name = s.label ? `${s.id} (${s.label})` : s.id;
-			const nextStr =
-				s.effectiveNextRunAt !== null
-					? `${formatTimestamp(s.effectiveNextRunAt, s.timezone, { compact: true })} (${formatCountdown(s.effectiveNextRunAt, nowMs)})`
-					: s.status;
+			const nextStr = formatScheduleWhen(s, nowMs, { withTimestamp: true });
 			let out =
 				theme.fg("success", `✓ ${verb} `) +
 				theme.fg("accent", name) +
@@ -172,10 +188,7 @@ export function renderScheduleResult(
 							? theme.fg("warning", "⏸")
 							: theme.fg("dim", "○");
 				const name = s.label ? `${s.id} (${s.label})` : s.id;
-				const when =
-					s.effectiveNextRunAt !== null
-						? formatCountdown(s.effectiveNextRunAt, nowMs)
-						: s.status;
+				const when = formatScheduleWhen(s, nowMs);
 				lines.push(
 					`  ${badge} ${theme.fg("accent", name)} ${theme.fg("muted", `${formatTimingBadge(s)} · ${when}`)} ${theme.fg("dim", `"${previewText(s.prompt, 44)}"`)}`,
 				);
@@ -284,6 +297,7 @@ export class SchedulesPanel implements Component {
 	private readonly callbacks: SchedulesPanelCallbacks;
 
 	private selectedIndex = 0;
+	private selectedId: string | undefined;
 	private showHistory = false;
 	private statusMessage = "";
 	private refreshTimer: ReturnType<typeof setInterval> | undefined;
@@ -307,13 +321,37 @@ export class SchedulesPanel implements Component {
 		this.refreshTimer.unref?.();
 	}
 
-	/** Stop the live refresh interval before closing the component. */
-	private close(): void {
+	/** Release the live countdown interval (invoked both by `close()` and pi's `ctx.ui.custom` teardown). */
+	dispose(): void {
 		if (this.refreshTimer) {
 			clearInterval(this.refreshTimer);
 			this.refreshTimer = undefined;
 		}
+	}
+
+	/** Stop the live refresh interval before closing the component. */
+	private close(): void {
+		this.dispose();
 		this.callbacks.onClose();
+	}
+
+	/** Reconcile `selectedIndex` with `selectedId` so cursor sticks to a schedule even if re-sorted. */
+	private resolveSelection(items: ScheduleRecord[]): number {
+		if (items.length === 0) {
+			this.selectedIndex = 0;
+			this.selectedId = undefined;
+			return -1;
+		}
+		if (this.selectedId) {
+			const idx = items.findIndex((s) => s.id === this.selectedId);
+			if (idx !== -1) {
+				this.selectedIndex = idx;
+				return idx;
+			}
+		}
+		this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, items.length - 1));
+		this.selectedId = items[this.selectedIndex]!.id;
+		return this.selectedIndex;
 	}
 
 	/** Handle keyboard navigation and schedule actions. */
@@ -327,36 +365,52 @@ export class SchedulesPanel implements Component {
 
 		if (data === "h" || data === "H") {
 			this.showHistory = !this.showHistory;
-			this.selectedIndex = 0;
+			const nextItems = this.manager.list({ includeHistory: this.showHistory });
+			this.resolveSelection(nextItems);
 			this.statusMessage = this.showHistory ? "Showing history" : "Showing active & paused only";
 			this.tui.requestRender();
 			return;
 		}
 
 		if (items.length === 0) return;
+		const currentIndex = this.resolveSelection(items);
 
 		if (matchesKey(data, "up") || data === "k") {
-			this.selectedIndex = (this.selectedIndex - 1 + items.length) % items.length;
+			const nextIdx = (currentIndex - 1 + items.length) % items.length;
+			this.selectedIndex = nextIdx;
+			this.selectedId = items[nextIdx]!.id;
 			this.tui.requestRender();
 			return;
 		}
 
 		if (matchesKey(data, "down") || data === "j") {
-			this.selectedIndex = (this.selectedIndex + 1) % items.length;
+			const nextIdx = (currentIndex + 1) % items.length;
+			this.selectedIndex = nextIdx;
+			this.selectedId = items[nextIdx]!.id;
 			this.tui.requestRender();
 			return;
 		}
 
-		const selected = items[Math.min(this.selectedIndex, items.length - 1)];
+		const selected = items[currentIndex];
 		if (!selected) return;
 
 		try {
 			if (data === "p" || data === "P") {
 				this.callbacks.onPauseToggle(selected.id);
-				this.statusMessage = selected.status === "active" ? `Paused ${selected.id}` : `Resumed ${selected.id}`;
+				this.selectedId = selected.id;
+				const after = this.manager.resolve(selected.id);
+				this.statusMessage =
+					after.status === "paused"
+						? `Paused ${selected.id}`
+						: after.status === "expired"
+							? `Expired ${selected.id}`
+							: `Resumed ${selected.id}`;
 				this.tui.requestRender();
 			} else if (data === "d" || data === "x" || matchesKey(data, "delete")) {
 				this.callbacks.onCancel(selected.id);
+				if (!this.showHistory) {
+					this.selectedId = undefined;
+				}
 				this.statusMessage = `Cancelled ${selected.id}`;
 				this.tui.requestRender();
 			} else if (data === "t" || data === "T") {
@@ -374,9 +428,7 @@ export class SchedulesPanel implements Component {
 		const th = this.theme;
 		const nowMs = Date.now();
 		const items = this.manager.list({ includeHistory: this.showHistory });
-		if (this.selectedIndex >= items.length) {
-			this.selectedIndex = Math.max(0, items.length - 1);
-		}
+		const currentIndex = this.resolveSelection(items);
 
 		const lines: string[] = [];
 		const title = th.fg("accent", th.bold(" ⏰ Schedules "));
@@ -402,7 +454,7 @@ export class SchedulesPanel implements Component {
 		} else {
 			for (let i = 0; i < items.length; i++) {
 				const s = items[i]!;
-				const isSelected = i === this.selectedIndex;
+				const isSelected = i === currentIndex;
 				const cursor = isSelected ? th.fg("accent", "▸") : " ";
 				const dot =
 					s.status === "active"
@@ -411,10 +463,7 @@ export class SchedulesPanel implements Component {
 							? th.fg("warning", "⏸")
 							: th.fg("dim", "○");
 				const name = s.label ? `${s.id} (${s.label})` : s.id;
-				const when =
-					s.status === "active" && s.effectiveNextRunAt !== null
-						? `${formatTimestamp(s.effectiveNextRunAt, s.timezone, { compact: true })} (${formatCountdown(s.effectiveNextRunAt, nowMs)})`
-						: s.status;
+				const when = formatScheduleWhen(s, nowMs, { withTimestamp: true });
 				const runs = isRecurringKind(s.kind)
 					? s.maxRuns !== undefined
 						? `runs ${s.runCount}/${s.maxRuns}`

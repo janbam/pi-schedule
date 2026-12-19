@@ -5,6 +5,7 @@
 
 import { describe, expect, test } from "bun:test";
 import {
+	MAX_HISTORY_RECORDS,
 	MAX_TIMER_STEP_MS,
 	ScheduleManager,
 	type TimerHandle,
@@ -173,12 +174,49 @@ describe("ScheduleManager one-shot & recurring lifecycles", () => {
 			timezone: "UTC",
 		});
 
-		// 10s + floor(0.5 * 4000) = 12s
+		// 10s + floor(0.5 * 4000) = 12s; intentional jitter must not report false delayMs
 		expect(schedule.effectiveNextRunAt).toBe(schedule.nextRunAt! + 2_000);
 		h.advance(11_999);
 		expect(h.fired.length).toBe(0);
 		h.advance(1);
 		expect(h.fired.length).toBe(1);
+		expect(h.fired[0]!.details.delayMs).toBe(0);
+	});
+
+	test("clears inherited maxRuns=1 when updating a one-shot schedule to recurring", () => {
+		const h = createHarness();
+		h.manager.create({ in: "10s", label: "convert", prompt: "Tick", timezone: "UTC" });
+		const { schedule } = h.manager.update({ id: "convert", every: "5s" });
+		expect(schedule.kind).toBe("every");
+		expect(schedule.maxRuns).toBeUndefined();
+
+		h.advance(16_000);
+		expect(h.fired.length).toBe(3);
+	});
+
+	test("resolve() returns an isolated clone and manual trigger on paused recurring sets nextRunAt=null", () => {
+		const h = createHarness();
+		h.manager.create({ every: "10s", label: "paused-rec", prompt: "Ping", timezone: "UTC" });
+		const snapshotBefore = h.manager.resolve("s1");
+		h.manager.pause({ id: "s1" });
+		expect(snapshotBefore.status).toBe("active");
+
+		h.manager.triggerNow("s1");
+		expect(h.fired.length).toBe(1);
+		expect(h.fired[0]!.details.nextRunAt).toBeNull();
+		expect(h.fired[0]!.content).not.toContain("next:");
+	});
+
+	test("readOnly restore loads schedules without arming timers or firing missed one-shots", () => {
+		const h1 = createHarness();
+		h1.manager.create({ in: "1m", prompt: "Old reminder", timezone: "UTC" });
+		const snap = h1.manager.getSnapshot();
+
+		const h2 = createHarness(h1.now() + 5 * 60_000);
+		h2.manager.restoreFromSnapshot(snap, "startup", undefined, { readOnly: true });
+		expect(h2.manager.list().length).toBe(1);
+		h2.advance(60_000);
+		expect(h2.fired.length).toBe(0);
 	});
 });
 
@@ -319,5 +357,34 @@ describe("ScheduleManager session restore (reload, resume, fork, tree)", () => {
 		h2.advance(60_000);
 		expect(h2.fired.length).toBe(2);
 		expect(h2.fired[1]!.details.label).toBe("recurring");
+	});
+
+	test("detects CLI --fork via sessionId mismatch even when restore reason is startup", () => {
+		const h1 = createHarness();
+		h1.manager.restoreFromSnapshot(null, "startup", "session-parent");
+		h1.manager.create({ in: "5m", label: "parent-only", prompt: "Do work", timezone: "UTC" });
+		const snap = h1.manager.getSnapshot();
+		expect(snap.sessionId).toBe("session-parent");
+
+		const h2 = createHarness(h1.now());
+		const res = h2.manager.restoreFromSnapshot(snap, "startup", "session-child");
+		expect(res.pausedOnFork).toBe(1);
+		expect(h2.manager.list()[0]!.status).toBe("paused");
+	});
+
+	test("prunes terminal history beyond MAX_HISTORY_RECORDS while retaining all active/paused schedules", () => {
+		const h = createHarness();
+		h.manager.create({ in: "1h", label: "still-active", prompt: "Keep me", timezone: "UTC" });
+
+		for (let i = 0; i < MAX_HISTORY_RECORDS + 15; i++) {
+			const { schedule } = h.manager.create({ in: "10s", prompt: `Job ${i}`, timezone: "UTC" });
+			h.advance(10);
+			h.manager.cancel({ id: schedule.id });
+		}
+
+		const all = h.manager.list({ includeHistory: true });
+		const terminal = all.filter((s) => s.status !== "active" && s.status !== "paused");
+		expect(terminal.length).toBe(MAX_HISTORY_RECORDS);
+		expect(all.some((s) => s.label === "still-active" && s.status === "active")).toBe(true);
 	});
 });

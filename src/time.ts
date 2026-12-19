@@ -93,9 +93,6 @@ const SHORT_WEEKDAY_TO_INDEX: Readonly<Record<string, number>> = {
 /** Cache of `Intl.DateTimeFormat` instances keyed by IANA timezone name for fast cron/time lookups. */
 const partsFormatterCache = new Map<string, Intl.DateTimeFormat>();
 
-/** Cache of timezone abbreviation formatters keyed by IANA timezone name. */
-const tzNameFormatterCache = new Map<string, Intl.DateTimeFormat>();
-
 /** Return the host system's IANA timezone, falling back to `"UTC"` if unavailable. */
 export function getLocalTimezone(): string {
 	return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
@@ -225,20 +222,50 @@ export function zonedPartsToEpochMs(
 	}
 
 	// On DST fall-back (ambiguous wall-clock hour), canonically prefer the earliest matching instant.
-	const earlier = candidate - 3_600_000;
-	const earlierParts = getZonedParts(earlier, timeZone);
-	if (
-		earlierParts.year === parts.year &&
-		earlierParts.month === parts.month &&
-		earlierParts.day === parts.day &&
-		earlierParts.hour === parts.hour &&
-		earlierParts.minute === parts.minute &&
-		earlierParts.second === second
-	) {
-		return earlier;
+	// Check both 60-minute and 30-minute offsets so half-hour DST zones (e.g. Australia/Lord_Howe) work too.
+	for (const shiftMs of [3_600_000, 1_800_000]) {
+		const earlier = candidate - shiftMs;
+		const earlierParts = getZonedParts(earlier, timeZone);
+		if (
+			earlierParts.year === parts.year &&
+			earlierParts.month === parts.month &&
+			earlierParts.day === parts.day &&
+			earlierParts.hour === parts.hour &&
+			earlierParts.minute === parts.minute &&
+			earlierParts.second === second
+		) {
+			return earlier;
+		}
 	}
 
 	return candidate;
+}
+
+/**
+ * Find the second occurrence of an ambiguous DST fall-back wall-clock instant if one exists
+ * after `firstEpochMs`, or `null` when the wall-clock time is unambiguous.
+ */
+export function findRepeatedZonedEpochMs(
+	parts: { year: number; month: number; day: number; hour: number; minute: number; second?: number },
+	firstEpochMs: number,
+	timeZone: string,
+): number | null {
+	const second = parts.second ?? 0;
+	for (const shiftMs of [1_800_000, 3_600_000]) {
+		const later = firstEpochMs + shiftMs;
+		const check = getZonedParts(later, timeZone);
+		if (
+			check.year === parts.year &&
+			check.month === parts.month &&
+			check.day === parts.day &&
+			check.hour === parts.hour &&
+			check.minute === parts.minute &&
+			check.second === second
+		) {
+			return later;
+		}
+	}
+	return null;
 }
 
 /** Validate that `(year, month, day)` is a real calendar date (rejects e.g. Feb 30 or Apr 31). */
@@ -418,9 +445,9 @@ export function parseAbsoluteTime(raw: string, nowMs: number, timeZone: string):
 		throw new Error('Absolute time cannot be empty. Examples: "14:30", "tomorrow 09:00", "2026-12-19 14:30".');
 	}
 
-	// 1. ISO-8601 date+time with explicit offset or trailing Z.
+	// 1. ISO-8601 date+time with explicit offset or trailing Z — compute UTC directly from captured groups.
 	const isoWithOffset = trimmed.match(
-		/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?\s*(Z|[+-]\d{2}:?\d{2})$/i,
+		/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?\s*(Z|([+-])(\d{2}):?(\d{2}))$/i,
 	);
 	if (isoWithOffset) {
 		const year = Number(isoWithOffset[1]);
@@ -429,19 +456,25 @@ export function parseAbsoluteTime(raw: string, nowMs: number, timeZone: string):
 		const hour = Number(isoWithOffset[4]);
 		const minute = Number(isoWithOffset[5]);
 		const second = isoWithOffset[6] !== undefined ? Number(isoWithOffset[6]) : 0;
+		const millisecond = isoWithOffset[7] !== undefined ? Number(isoWithOffset[7].padEnd(3, "0")) : 0;
 
 		if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
 			throw new Error(`Invalid calendar date or time in "${raw}".`);
 		}
 
-		const normalizedIso = trimmed.replace(" ", "T").replace(/\s*(Z|[+-]\d{2}:?\d{2})$/i, (_m, tz: string) => {
-			if (tz.toUpperCase() === "Z") return "Z";
-			return tz.includes(":") ? tz : `${tz.slice(0, 3)}:${tz.slice(3)}`;
-		});
-		const epochMs = Date.parse(normalizedIso);
-		if (!Number.isFinite(epochMs)) {
-			throw new Error(`Could not parse ISO timestamp "${raw}".`);
+		let offsetMs = 0;
+		const tzToken = isoWithOffset[8]!;
+		if (tzToken.toUpperCase() !== "Z") {
+			const sign = isoWithOffset[9] === "-" ? -1 : 1;
+			const offHours = Number(isoWithOffset[10]);
+			const offMinutes = Number(isoWithOffset[11]);
+			if (offHours > 23 || offMinutes > 59) {
+				throw new Error(`Invalid timezone offset "${tzToken}" in "${raw}".`);
+			}
+			offsetMs = sign * (offHours * 60 + offMinutes) * 60_000;
 		}
+
+		const epochMs = Date.UTC(year, month - 1, day, hour, minute, second, millisecond) - offsetMs;
 		if (epochMs <= nowMs) {
 			throw new Error(
 				`Target time "${raw}" (${formatTimestamp(epochMs, timeZone)}) is in the past. Current time is ${formatTimestamp(nowMs, timeZone)}.`,
@@ -480,19 +513,33 @@ export function parseAbsoluteTime(raw: string, nowMs: number, timeZone: string):
 	// 3. Bare time-of-day (`"14:30"`, `"2:30pm"`, `"9am"`): today if ahead, otherwise tomorrow.
 	const bareTime = parseTimeOfDay(trimmed);
 	if (bareTime) {
-		const todayEpoch = zonedPartsToEpochMs(
-			{
-				year: nowParts.year,
-				month: nowParts.month,
-				day: nowParts.day,
-				hour: bareTime.hour,
-				minute: bareTime.minute,
-				second: bareTime.second,
-			},
-			timeZone,
-		);
-		if (todayEpoch !== null && todayEpoch > nowMs) {
-			return { epochMs: todayEpoch, rolledToTomorrow: false };
+		const todayParts = {
+			year: nowParts.year,
+			month: nowParts.month,
+			day: nowParts.day,
+			hour: bareTime.hour,
+			minute: bareTime.minute,
+			second: bareTime.second,
+		};
+		const todayEpoch = zonedPartsToEpochMs(todayParts, timeZone);
+
+		// If the target wall-clock time is still ahead of the current wall-clock time today but
+		// maps to a nonexistent DST spring-forward gap, fail loudly instead of silently rolling to tomorrow.
+		const targetSecOfDay = bareTime.hour * 3600 + bareTime.minute * 60 + bareTime.second;
+		const nowSecOfDay = nowParts.hour * 3600 + nowParts.minute * 60 + nowParts.second;
+		if (todayEpoch === null && targetSecOfDay > nowSecOfDay) {
+			requireValidZonedEpoch(todayParts, timeZone, raw);
+		}
+
+		if (todayEpoch !== null) {
+			if (todayEpoch > nowMs) {
+				return { epochMs: todayEpoch, rolledToTomorrow: false };
+			}
+			// During a DST fall-back repeated hour, check whether the second occurrence is still ahead today.
+			const secondEpoch = findRepeatedZonedEpochMs(todayParts, todayEpoch, timeZone);
+			if (secondEpoch !== null && secondEpoch > nowMs) {
+				return { epochMs: secondEpoch, rolledToTomorrow: false };
+			}
 		}
 
 		const tomorrow = addCalendarDays(nowParts.year, nowParts.month, nowParts.day, 1);
@@ -518,22 +565,24 @@ export function parseAbsoluteTime(raw: string, nowMs: number, timeZone: string):
 		const tod = parseTimeOfDay(relativeDayMatch[2]!);
 		if (tod) {
 			if (dayToken === "today") {
-				const epochMs = requireValidZonedEpoch(
-					{
-						year: nowParts.year,
-						month: nowParts.month,
-						day: nowParts.day,
-						hour: tod.hour,
-						minute: tod.minute,
-						second: tod.second,
-					},
-					timeZone,
-					raw,
-				);
+				const todayParts = {
+					year: nowParts.year,
+					month: nowParts.month,
+					day: nowParts.day,
+					hour: tod.hour,
+					minute: tod.minute,
+					second: tod.second,
+				};
+				let epochMs = requireValidZonedEpoch(todayParts, timeZone, raw);
 				if (epochMs <= nowMs) {
-					throw new Error(
-						`Target time "${raw}" (${formatTimestamp(epochMs, timeZone)}) has already passed today. Current time is ${formatTimestamp(nowMs, timeZone)}.`,
-					);
+					const secondEpoch = findRepeatedZonedEpochMs(todayParts, epochMs, timeZone);
+					if (secondEpoch !== null && secondEpoch > nowMs) {
+						epochMs = secondEpoch;
+					} else {
+						throw new Error(
+							`Target time "${raw}" (${formatTimestamp(epochMs, timeZone)}) has already passed today. Current time is ${formatTimestamp(nowMs, timeZone)}.`,
+						);
+					}
 				}
 				return { epochMs, rolledToTomorrow: false };
 			}
@@ -635,35 +684,22 @@ export function formatUtcOffset(offsetMs: number): string {
 	return `${sign}${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
 }
 
-/** Extract a short timezone abbreviation (e.g. `"CET"`, `"PST"`, `"UTC"`) for `epochMs`. */
-function getTimezoneAbbreviation(epochMs: number, timeZone: string): string {
-	let formatter = tzNameFormatterCache.get(timeZone);
-	if (!formatter) {
-		formatter = new Intl.DateTimeFormat("en-US", {
-			timeZone,
-			timeZoneName: "short",
-		});
-		tzNameFormatterCache.set(timeZone, formatter);
-	}
-	const tzPart = formatter.formatToParts(new Date(epochMs)).find((p) => p.type === "timeZoneName");
-	return tzPart?.value ?? timeZone;
-}
-
 /**
- * Format an epoch timestamp as a readable wall-clock string with timezone & offset.
+ * Format an epoch timestamp as a readable wall-clock string with UTC offset and timezone.
  *
- * Example: `"2026-12-19 14:30:00 CET (Europe/Berlin, +01:00)"`.
+ * Examples:
+ * - Full: `"2026-12-19 14:30:00 +01:00 (Europe/Berlin)"`
+ * - Compact: `"2026-12-19 14:30:00 +01:00"`
  */
 export function formatTimestamp(epochMs: number, timeZone: string, options?: { compact?: boolean }): string {
 	const p = getZonedParts(epochMs, timeZone);
 	const date = `${p.year}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
 	const time = `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}:${String(p.second).padStart(2, "0")}`;
-	const abbr = getTimezoneAbbreviation(epochMs, timeZone);
-	if (options?.compact) {
-		return `${date} ${time} ${abbr}`;
-	}
 	const offset = formatUtcOffset(getTimezoneOffsetMs(epochMs, timeZone));
-	return `${date} ${time} ${abbr} (${timeZone}, ${offset})`;
+	if (options?.compact) {
+		return `${date} ${time} ${offset}`;
+	}
+	return `${date} ${time} ${offset} (${timeZone})`;
 }
 
 /**

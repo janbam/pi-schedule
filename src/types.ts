@@ -69,9 +69,9 @@ export interface ScheduleRecord {
 	createdAt: number;
 	/** UTC epoch ms when this schedule was last modified. */
 	updatedAt: number;
-	/** Nominal UTC epoch ms of the next scheduled firing, or `null` when not active. */
+	/** Nominal UTC epoch ms of the next scheduled firing (`null` in terminal states; preserved while paused). */
 	nextRunAt: number | null;
-	/** Effective UTC epoch ms including any per-run jitter, or `null` when not active. */
+	/** Effective UTC epoch ms including any per-run jitter (`null` in terminal states; preserved while paused). */
 	effectiveNextRunAt: number | null;
 	/** UTC epoch ms of the most recent delivered firing. */
 	lastRunAt?: number;
@@ -88,9 +88,11 @@ export interface ScheduleRecord {
 export interface ScheduleSnapshot {
 	/** Schema version for forward-safe deserialization. */
 	version: 1;
+	/** Session ID that authored this snapshot (used to detect forked/cloned sessions even across CLI `--fork`). */
+	sessionId?: string;
 	/** Next sequential numeric ID to allocate (`s<nextId>`). */
 	nextId: number;
-	/** All schedules on this branch (active, paused, and historical). */
+	/** All schedules on this branch (active, paused, and bounded recent history). */
 	schedules: ScheduleRecord[];
 }
 

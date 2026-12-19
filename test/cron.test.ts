@@ -18,6 +18,10 @@ describe("parseCron", () => {
 		expect(Array.from(sun7.months)).toEqual([1, 12]);
 		expect(Array.from(sun7.daysOfWeek).sort()).toEqual([0, 5, 6]);
 
+		// Stepped DOW (`1/2`, `1/3`) must not wrap through 7 into Sunday (0)
+		expect(Array.from(parseCron("0 9 * * 1/2").daysOfWeek)).toEqual([1, 3, 5]);
+		expect(Array.from(parseCron("0 9 * * 1/3").daysOfWeek)).toEqual([1, 4]);
+
 		const daily = parseCron("@daily");
 		expect(Array.from(daily.minutes)).toEqual([0]);
 		expect(Array.from(daily.hours)).toEqual([0]);
@@ -91,5 +95,10 @@ describe("nextCronTimestamp", () => {
 		// Created mid-second 02:xx hour (02:15 CET = 01:15Z) -> fires at 02:30 CET (01:30Z)
 		const midSecond = Date.parse("2026-10-25T01:15:00Z");
 		expect(nextCronTimestamp(cron, midSecond, "Europe/Berlin")).toBe(Date.parse("2026-10-25T01:30:00Z"));
+
+		// Minute-59 right before fall-back boundary (`59 2 * * *` firing at 00:59Z) must NOT double-fire at 01:59Z
+		const cron59 = parseCron("59 2 * * *");
+		const atFirst59 = Date.parse("2026-10-25T00:59:00Z");
+		expect(nextCronTimestamp(cron59, atFirst59, "Europe/Berlin")).toBe(Date.parse("2026-10-26T01:59:00Z"));
 	});
 });
