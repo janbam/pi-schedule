@@ -5,7 +5,7 @@ A zero-dependency `pi` extension that gives the AI agent a `schedule` tool for o
 ## Features
 
 - **Four natural scheduling modes** (pick one per schedule):
-  - `in` — relative one-shot delay with human-friendly compound units (`"30s"`, `"5m"`, `"1h30m"`, `"2d 4h"`, `"1.5h"`, `"5 minutes and 30 seconds"`)
+  - `in` — relative one-shot delay with compact units (`ms`, `s`, `m`, `h`, `d`, `w`), e.g. `"30s"`, `"5m"`, `"1h30m"`, `"2d 4h"`, `"1.5h"`
   - `at` — absolute wall-clock time (`"14:30"`, `"2:30pm"`, `"tomorrow 09:00"`, `"mon 09:00"`, `"2026-12-19 14:30"`, or ISO-8601 `"2026-12-19T14:30:00+01:00"`). Bare times roll to tomorrow automatically if they have already passed today.
   - `every` — recurring interval down to 1 second (`"30s"`, `"5m"`, `"1h30m"`, `"1d"`)
   - `cron` — standard 5-field cron (`"*/5 * * * *"`, `"0 9 * * 1-5"`) and macros (`@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`, `@yearly`)

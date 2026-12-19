@@ -25,17 +25,17 @@ describe("parseDuration", () => {
 		expect(parseDuration("2d 4h")).toBe(187_200_000);
 		expect(parseDuration("1w")).toBe(604_800_000);
 		expect(parseDuration("1.5h")).toBe(5_400_000);
-		expect(parseDuration("2.5 minutes")).toBe(150_000);
-		expect(parseDuration("5 minutes and 30 seconds")).toBe(330_000);
 		expect(parseDuration("+15m")).toBe(900_000);
-		expect(parseDuration("in 2h, 10m")).toBe(7_800_000);
 	});
 
-	test("rejects bare unitless numbers, empty strings, zero, and unknown units", () => {
+	test("rejects bare unitless numbers, prose phrases, empty strings, zero, and unknown units", () => {
 		expect(() => parseDuration("")).toThrow(/empty/i);
 		expect(() => parseDuration("30")).toThrow(/missing a unit/i);
 		expect(() => parseDuration("0s")).toThrow(/greater than zero/i);
-		expect(() => parseDuration("5 lightyears")).toThrow(/Unknown duration unit/i);
+		expect(() => parseDuration("5 minutes and 30 seconds")).toThrow(/Invalid duration/i);
+		expect(() => parseDuration("5m and 30s")).toThrow(/Invalid duration/i);
+		expect(() => parseDuration("5 lightyears")).toThrow(/Invalid duration/i);
+		expect(() => parseDuration("5ly")).toThrow(/Unknown duration unit/i);
 		expect(() => parseDuration("soon")).toThrow(/Invalid duration/i);
 	});
 });

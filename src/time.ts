@@ -25,36 +25,14 @@ export interface ParsedAbsoluteTime {
 	rolledToTomorrow: boolean;
 }
 
-/** Unit multipliers in milliseconds for duration parsing. */
+/** Unit multipliers in milliseconds for duration parsing (`ms`, `s`, `m`, `h`, `d`, `w`). */
 const DURATION_UNITS_MS: Readonly<Record<string, number>> = {
 	ms: 1,
-	msec: 1,
-	msecs: 1,
-	millisecond: 1,
-	milliseconds: 1,
 	s: 1_000,
-	sec: 1_000,
-	secs: 1_000,
-	second: 1_000,
-	seconds: 1_000,
 	m: 60_000,
-	min: 60_000,
-	mins: 60_000,
-	minute: 60_000,
-	minutes: 60_000,
 	h: 3_600_000,
-	hr: 3_600_000,
-	hrs: 3_600_000,
-	hour: 3_600_000,
-	hours: 3_600_000,
 	d: 86_400_000,
-	day: 86_400_000,
-	days: 86_400_000,
 	w: 604_800_000,
-	wk: 604_800_000,
-	wks: 604_800_000,
-	week: 604_800_000,
-	weeks: 604_800_000,
 };
 
 /** Weekday name lookup (0 = Sunday .. 6 = Saturday). */
@@ -296,11 +274,11 @@ export function addCalendarDays(
 }
 
 /**
- * Parse a human-friendly duration string into positive milliseconds.
+ * Parse a compact duration string into positive milliseconds.
  *
- * Accepts compact and spaced compound durations (`"30s"`, `"1h30m"`, `"2d 4h 15m"`,
- * `"1.5h"`, `"5 minutes and 30 seconds"`, `"+10m"`, `"in 2m"`). Rejects bare unitless
- * numbers loudly so seconds vs. minutes are never guessed.
+ * Accepts compact and space-separated compound durations with short units (`ms`, `s`, `m`, `h`, `d`, `w`),
+ * decimals, and an optional leading `+`: e.g. `"500ms"`, `"30s"`, `"1h30m"`, `"2d 4h 15m"`, `"1.5h"`, `"+10m"`.
+ * Rejects bare unitless numbers and natural-language prose loudly.
  */
 export function parseDuration(raw: string): number {
 	const trimmed = raw.trim();
@@ -315,19 +293,15 @@ export function parseDuration(raw: string): number {
 		);
 	}
 
-	// Strip optional leading `+` or `in ` prefix.
-	const normalized = trimmed
-		.replace(/^in\s+/i, "")
-		.replace(/^\+\s*/, "")
-		.trim();
-
+	// Strip optional leading `+`.
+	const normalized = trimmed.startsWith("+") ? trimmed.slice(1).trim() : trimmed;
 	if (!normalized) {
 		throw new Error(`Invalid duration "${raw}". Examples: "30s", "5m", "1h30m", "2d 4h".`);
 	}
 
-	// Walk left-to-right consuming `<number><unit>` tokens separated by whitespace, commas, or "and".
-	const tokenPattern = /(\d+(?:\.\d+)?)\s*([a-zA-Z]+)/y;
-	const separatorPattern = /(?:\s*,\s*|\s+and\s+|\s+)/y;
+	// Walk left-to-right consuming `<number><unit>` tokens separated by optional whitespace.
+	const tokenPattern = /(\d+(?:\.\d+)?)([a-zA-Z]+)/y;
+	const wsPattern = /\s+/y;
 
 	let pos = 0;
 	let totalMs = 0;
@@ -347,7 +321,7 @@ export function parseDuration(raw: string): number {
 		const multiplier = DURATION_UNITS_MS[unitKey];
 		if (!multiplier) {
 			throw new Error(
-				`Unknown duration unit "${match[2]}" in "${raw}". Supported units: ms, s/sec/seconds, m/min/minutes, h/hr/hours, d/days, w/weeks.`,
+				`Unknown duration unit "${match[2]}" in "${raw}". Supported units: ms, s, m, h, d, w.`,
 			);
 		}
 		if (!Number.isFinite(amount) || amount < 0) {
@@ -358,12 +332,11 @@ export function parseDuration(raw: string): number {
 		tokenCount++;
 		pos = tokenPattern.lastIndex;
 
-		// Consume optional separator between compound segments.
+		// Consume optional whitespace between compound segments (e.g. `"2d 4h"`).
 		if (pos < normalized.length) {
-			separatorPattern.lastIndex = pos;
-			const sepMatch = separatorPattern.exec(normalized);
-			if (sepMatch) {
-				pos = separatorPattern.lastIndex;
+			wsPattern.lastIndex = pos;
+			if (wsPattern.exec(normalized)) {
+				pos = wsPattern.lastIndex;
 			}
 		}
 	}
