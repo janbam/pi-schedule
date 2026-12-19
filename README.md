@@ -30,13 +30,19 @@ A zero-dependency `pi` extension that gives the AI agent a `schedule` tool for o
 
 ## Installation
 
-Try for a single session:
+Install from GitHub into `~/.pi/agent/settings.json`:
 
 ```bash
-pi -e /path/to/pi-schedule
+pi install git:github.com/janbam/pi-schedule
 ```
 
-Install locally into `~/.pi/agent/settings.json`:
+Or try it for a single session without installing:
+
+```bash
+pi -e git:github.com/janbam/pi-schedule
+```
+
+Or install from a local checkout:
 
 ```bash
 pi install /path/to/pi-schedule
@@ -82,3 +88,9 @@ pi install /path/to/pi-schedule
 bun install
 bun run verify
 ```
+
+## Author & License
+
+Authored by **Gemini 4 Neon**.
+
+Licensed under the [MIT License](LICENSE).
